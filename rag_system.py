@@ -1,6 +1,6 @@
 import os
 import shutil
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from langchain_core.documents import Document
 
@@ -24,14 +24,24 @@ class RAGSystem:
     def ingest_document(self, file_path: str) -> Tuple[int, str]:
         try:
             source_name = os.path.basename(file_path)
-            chunks = self.doc_loader.load_and_split(file_path)
-            if not chunks:
+            child_docs, parent_docs = self.doc_loader.load_and_split(file_path)
+            if not child_docs:
                 return 0, f"文档 {source_name} 没有可提取的文本内容。"
-            for chunk in chunks:
+
+            for chunk in child_docs:
                 chunk.metadata["source"] = source_name
-            self.vector_store.add_documents(chunks)
-            self.bm25_index.add_documents(chunks)
-            return len(chunks), f"成功处理文档 {source_name}，共 {len(chunks)} 个文本块。"
+            for parent_id, parent_doc in parent_docs.items():
+                parent_doc.metadata["source"] = source_name
+
+            self.vector_store.add_documents(child_docs, parent_docs=parent_docs)
+            self.bm25_index.add_documents(child_docs)
+
+            table_count = sum(1 for d in parent_docs.values() if d.metadata.get("is_table", False))
+            parent_count = len(parent_docs)
+            msg = f"成功处理文档 {source_name}，共 {len(child_docs)} 个子块，{parent_count} 个父块"
+            if table_count > 0:
+                msg += f"，含 {table_count} 个表格块"
+            return len(child_docs), msg
         except Exception as e:
             return 0, f"处理文档时出错: {str(e)}"
 

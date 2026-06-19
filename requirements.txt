@@ -12,3 +12,4 @@ flagembedding==1.2.11
 gradio==5.5.0
 numpy==1.26.4
 pydantic==2.9.2
+unstructured[pdf,docx]==0.16.10

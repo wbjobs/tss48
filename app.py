@@ -19,19 +19,32 @@ def get_rag_system() -> RAGSystem:
     return rag_sys
 
 
-def format_source_info(doc: Document, score: float, idx: int) -> str:
-    source = doc.metadata.get("source", "未知来源")
-    page = doc.metadata.get("page", "")
+def format_source_info(
+    parent_doc: Document, score: float, idx: int, child_doc: Document = None
+) -> str:
+    source = parent_doc.metadata.get("source", "未知来源")
+    page = parent_doc.metadata.get("page", "")
     page_info = f" - 第{page}页" if page else ""
-    content_preview = doc.page_content[:300]
-    if len(doc.page_content) > 300:
+    is_table = parent_doc.metadata.get("is_table", False)
+    table_tag = "📊 " if is_table else "📄 "
+    content_preview = parent_doc.page_content[:300]
+    if len(parent_doc.page_content) > 300:
         content_preview += "..."
-    return f"""### 📄 参考文档 {idx}
-**来源**: {source}{page_info} | **相关度**: {score:.4f}
+
+    child_info = ""
+    if child_doc:
+        child_preview = child_doc.page_content[:150]
+        if len(child_doc.page_content) > 150:
+            child_preview += "..."
+        child_info = f"\n> 🎯 匹配片段: {child_preview}"
+
+    return f"""### {table_tag}参考文档 {idx}
+**来源**: {source}{page_info} | **相关度**: {score:.4f}{(" | **表格数据**" if is_table else "")}
 
 ```
 {content_preview}
 ```
+{child_info}
 ---"""
 
 
@@ -90,8 +103,8 @@ def answer_question(question: str, top_k: int, stream: bool):
         sources_text = ""
         if retrieved:
             parts = []
-            for i, (doc, score) in enumerate(retrieved, 1):
-                parts.append(format_source_info(doc, score, i))
+            for i, (parent_doc, score, child_doc) in enumerate(retrieved, 1):
+                parts.append(format_source_info(parent_doc, score, i, child_doc))
             sources_text = "\n".join(parts)
         else:
             sources_text = "未检索到相关文档。"
@@ -106,8 +119,8 @@ def answer_question(question: str, top_k: int, stream: bool):
         sources_text = ""
         if retrieved:
             parts = []
-            for i, (doc, score) in enumerate(retrieved, 1):
-                parts.append(format_source_info(doc, score, i))
+            for i, (parent_doc, score, child_doc) in enumerate(retrieved, 1):
+                parts.append(format_source_info(parent_doc, score, i, child_doc))
             sources_text = "\n".join(parts)
         else:
             sources_text = "未检索到相关文档。"

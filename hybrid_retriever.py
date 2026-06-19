@@ -1,5 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Optional, Tuple
 
 from langchain_core.documents import Document
 from flagembedding import FlagReranker
@@ -88,13 +88,44 @@ class HybridRetriever:
         reranked.sort(key=lambda x: x[1], reverse=True)
         return reranked[:top_k]
 
+    def _expand_to_parent_docs(
+        self,
+        child_results: List[Tuple[Document, float]],
+    ) -> List[Tuple[Document, float, Optional[Document]]]:
+        parent_ids = []
+        for doc, score in child_results:
+            parent_id = doc.metadata.get("parent_id")
+            if parent_id:
+                parent_ids.append(parent_id)
+
+        parent_docs_map: Dict[str, Document] = {}
+        if parent_ids:
+            parent_docs_map = self.vector_store.get_parent_docs(parent_ids)
+
+        expanded = []
+        seen_parent_ids: Dict[str, int] = {}
+        for doc, score in child_results:
+            parent_id = doc.metadata.get("parent_id")
+            parent_doc = parent_docs_map.get(parent_id) if parent_id else None
+
+            if parent_id and parent_id in seen_parent_ids:
+                continue
+
+            if parent_doc:
+                seen_parent_ids[parent_id] = len(expanded)
+                expanded.append((parent_doc, score, doc))
+            else:
+                expanded.append((doc, score, None))
+
+        return expanded
+
     def search(
         self,
         query: str,
         vector_k: int = None,
         bm25_k: int = None,
         top_k: int = None,
-    ) -> List[Tuple[Document, float]]:
+    ) -> List[Tuple[Document, float, Optional[Document]]]:
         vector_k = vector_k or Config.VECTOR_TOP_K
         bm25_k = bm25_k or Config.BM25_TOP_K
         top_k = top_k or Config.FINAL_TOP_K
@@ -112,4 +143,5 @@ class HybridRetriever:
 
         fused = self._fuse_scores(candidates)
         reranked = self._rerank(query, fused, top_k)
-        return reranked
+        expanded = self._expand_to_parent_docs(reranked)
+        return expanded

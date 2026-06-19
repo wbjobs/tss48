@@ -16,6 +16,8 @@ class Config:
 
     CHUNK_SIZE: int = 512
     CHUNK_OVERLAP: int = 64
+    PARENT_CHUNK_SIZE: int = 1500
+    PARENT_CHUNK_OVERLAP: int = 200
 
     VECTOR_TOP_K: int = 20
     BM25_TOP_K: int = 20
