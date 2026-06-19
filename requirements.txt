@@ -1,0 +1,14 @@
+langchain==0.3.3
+langchain-community==0.3.2
+langchain-core==0.3.12
+langchain-text-splitters==0.3.0
+chromadb==0.5.15
+pypdf==5.0.1
+python-docx==1.1.2
+rank-bm25==0.2.2
+jieba==0.42.1
+sentence-transformers==3.2.1
+flagembedding==1.2.11
+gradio==5.5.0
+numpy==1.26.4
+pydantic==2.9.2
