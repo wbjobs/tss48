@@ -1,14 +1,18 @@
 import os
 import shutil
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from langchain_core.documents import Document
 
 from bm25_index import BM25Index
+from code_executor import CodeExecutor
 from config import Config
+from dialogue_memory import DialogueMemory
 from document_processor import DocumentLoader
 from hybrid_retriever import HybridRetriever
+from query_classifier import QueryClassifier
 from rag_generator import RAGGenerator
+from router import Router
 from vector_store import VectorStore
 
 
@@ -20,6 +24,23 @@ class RAGSystem:
         self.bm25_index = BM25Index()
         self.retriever = HybridRetriever(self.vector_store, self.bm25_index)
         self.generator = RAGGenerator()
+        self.classifier = QueryClassifier()
+        self.code_executor = CodeExecutor()
+        self.router = Router(
+            retriever=self.retriever,
+            generator=self.generator,
+            classifier=self.classifier,
+            code_executor=self.code_executor,
+        )
+        self.memory: Dict[str, DialogueMemory] = {}
+
+    def get_memory(self, session_id: Optional[str] = None) -> DialogueMemory:
+        if session_id and session_id in self.memory:
+            return self.memory[session_id]
+        memory = DialogueMemory(session_id)
+        if session_id:
+            self.memory[session_id] = memory
+        return memory
 
     def ingest_document(self, file_path: str) -> Tuple[int, str]:
         try:
@@ -64,28 +85,143 @@ class RAGSystem:
             "documents": self.list_documents(),
         }
 
-    def search(self, query: str, top_k: Optional[int] = None):
-        results = self.retriever.search(query, top_k=top_k)
-        return results
+    def has_documents(self) -> bool:
+        return self.vector_store.count() > 0
+
+    def classify_query(
+        self,
+        query: str,
+        session_id: Optional[str] = None,
+    ) -> Tuple[str, float, Dict[str, float]]:
+        memory = self.get_memory(session_id)
+        dialogue_context = memory.get_context_window(3)
+        return self.router.classify(query, dialogue_context, self.has_documents())
+
+    def search(self, query: str, top_k: Optional[int] = None, session_id: Optional[str] = None):
+        memory = self.get_memory(session_id)
+        retrieval_query = memory.get_retrieval_query(query)
+        results = self.retriever.search(retrieval_query, top_k=top_k)
+        return results, retrieval_query
 
     def query(
         self,
         query: str,
         top_k: Optional[int] = None,
         stream: bool = False,
+        session_id: Optional[str] = None,
     ):
-        retrieved = self.search(query, top_k=top_k)
-        if stream:
-            return retrieved, self.generator.generate_stream(query, retrieved)
+        memory = self.get_memory(session_id)
+        dialogue_context = memory.get_full_context()
+
+        query_type, confidence, kw_scores = self.classify_query(query, session_id)
+
+        retrieval_query = memory.get_retrieval_query(query)
+
+        if query_type in ("fact", "calculation"):
+            retrieved = self.retriever.search(retrieval_query, top_k=top_k)
         else:
-            answer = self.generator.generate(query, retrieved)
-            return retrieved, answer
+            retrieved = []
+
+        if stream:
+            answer_iter, code, exec_result, final_retrieved = self.router.route_stream(
+                query=query,
+                query_type=query_type,
+                retrieved_docs=retrieved,
+                dialogue_context=dialogue_context,
+            )
+
+            def _stream_with_memory():
+                full_answer = ""
+                for chunk in answer_iter:
+                    full_answer += chunk
+                    yield chunk
+                memory.add_message(
+                    "user",
+                    query,
+                    metadata={
+                        "query_type": query_type,
+                        "confidence": confidence,
+                        "retrieval_query": retrieval_query,
+                    },
+                )
+                memory.add_message(
+                    "assistant",
+                    full_answer,
+                    metadata={
+                        "query_type": query_type,
+                        "code_generated": bool(code),
+                        "exec_success": exec_result.get("success") if exec_result else None,
+                    },
+                )
+
+            return (
+                final_retrieved,
+                _stream_with_memory(),
+                query_type,
+                confidence,
+                retrieval_query,
+                code,
+                exec_result,
+            )
+        else:
+            answer, code, exec_result, final_retrieved = self.router.route(
+                query=query,
+                query_type=query_type,
+                retrieved_docs=retrieved,
+                dialogue_context=dialogue_context,
+                stream=False,
+            )
+
+            memory.add_message(
+                "user",
+                query,
+                metadata={
+                    "query_type": query_type,
+                    "confidence": confidence,
+                    "retrieval_query": retrieval_query,
+                },
+            )
+            memory.add_message(
+                "assistant",
+                answer,
+                metadata={
+                    "query_type": query_type,
+                    "code_generated": bool(code),
+                    "exec_success": exec_result.get("success") if exec_result else None,
+                },
+            )
+
+            return (
+                final_retrieved,
+                answer,
+                query_type,
+                confidence,
+                retrieval_query,
+                code,
+                exec_result,
+            )
+
+    def clear_chat_history(self, session_id: Optional[str] = None) -> str:
+        if session_id and session_id in self.memory:
+            self.memory[session_id].clear()
+            del self.memory[session_id]
+            return "对话历史已清空。"
+        elif not session_id:
+            self.memory.clear()
+            return "所有对话历史已清空。"
+        return "未找到指定会话。"
+
+    def get_chat_stats(self, session_id: Optional[str] = None) -> Dict:
+        if session_id and session_id in self.memory:
+            return self.memory[session_id].get_stats()
+        return {}
 
     def clear_all(self) -> str:
         try:
             self.vector_store.clear()
             self.bm25_index.clear()
-            return "已清空所有索引数据。"
+            self.memory.clear()
+            return "已清空所有索引数据和对话历史。"
         except Exception as e:
             return f"清空数据时出错: {str(e)}"
 

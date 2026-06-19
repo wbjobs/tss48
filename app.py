@@ -1,6 +1,7 @@
 import os
 import time
-from typing import List, Tuple
+import uuid
+from typing import Dict, List, Optional, Tuple
 
 import gradio as gr
 from langchain_core.documents import Document
@@ -10,6 +11,7 @@ from rag_system import RAGSystem
 
 
 rag_sys = None
+DEFAULT_SESSION_ID = "default_session"
 
 
 def get_rag_system() -> RAGSystem:
@@ -17,6 +19,12 @@ def get_rag_system() -> RAGSystem:
     if rag_sys is None:
         rag_sys = RAGSystem()
     return rag_sys
+
+
+def get_session_id(session_state: Optional[Dict] = None) -> str:
+    if session_state and "session_id" in session_state:
+        return session_state["session_id"]
+    return DEFAULT_SESSION_ID
 
 
 def format_source_info(
@@ -46,6 +54,57 @@ def format_source_info(
 ```
 {child_info}
 ---"""
+
+
+def format_query_info(
+    query_type: str,
+    confidence: float,
+    retrieval_query: Optional[str] = None,
+    original_query: str = "",
+) -> str:
+    type_emoji = {
+        "fact": "🔍 事实查询",
+        "calculation": "🧮 计算推理",
+        "chat": "💬 闲聊对话",
+    }.get(query_type, "❓ 未知类型")
+
+    type_name = Config.QUERY_TYPES.get(query_type, "未知类型")
+
+    info = f"**{type_emoji}** | **置信度**: {confidence:.2%}"
+
+    if retrieval_query and retrieval_query != original_query:
+        info += f"\n\n🔄 **检索查询**: `{retrieval_query}`"
+
+    return info
+
+
+def format_code_block(code: str, exec_result: Optional[Dict] = None) -> str:
+    if not code:
+        return ""
+
+    parts = [
+        "### 💻 生成的代码",
+        "```python",
+        code,
+        "```",
+    ]
+
+    if exec_result:
+        parts.append("\n### ⚡ 执行结果")
+        if exec_result.get("success"):
+            parts.append("✅ **执行成功**")
+            if exec_result.get("stdout"):
+                parts.append("```")
+                parts.append(exec_result["stdout"])
+                parts.append("```")
+        else:
+            parts.append("❌ **执行失败**")
+            if exec_result.get("stderr"):
+                parts.append("```")
+                parts.append(exec_result["stderr"])
+                parts.append("```")
+
+    return "\n".join(parts)
 
 
 def handle_upload(files):
@@ -92,39 +151,72 @@ def clear_all_handler():
     return msg, get_document_list()
 
 
-def answer_question(question: str, top_k: int, stream: bool):
-    if not question.strip():
-        return "", "请输入您的问题。"
+def clear_chat_handler(history: List):
+    rag = get_rag_system()
+    msg = rag.clear_chat_history(DEFAULT_SESSION_ID)
+    return [], "", msg
+
+
+def user_input_handler(user_message: str, history: List):
+    if not user_message.strip():
+        return "", history, "", "", ""
+    history = history or []
+    history.append([user_message, None])
+    return "", history, "", "", ""
+
+
+def bot_response_handler(
+    history: List,
+    top_k: int,
+    stream: bool,
+    session_state: Optional[Dict] = None,
+):
+    if not history or not history[-1] or history[-1][0] is None:
+        yield history, "", "", ""
+        return
+
+    user_message = history[-1][0]
+    history[-1][1] = ""
 
     rag = get_rag_system()
+    session_id = get_session_id(session_state)
+
+    (
+        retrieved,
+        answer_iter,
+        query_type,
+        confidence,
+        retrieval_query,
+        code,
+        exec_result,
+    ) = rag.query(
+        query=user_message,
+        top_k=top_k,
+        stream=stream,
+        session_id=session_id,
+    )
+
+    query_info = format_query_info(query_type, confidence, retrieval_query, user_message)
+
+    sources_text = ""
+    if retrieved:
+        parts = []
+        for i, (parent_doc, score, child_doc) in enumerate(retrieved, 1):
+            parts.append(format_source_info(parent_doc, score, i, child_doc))
+        sources_text = "\n".join(parts)
+    elif query_type != "chat":
+        sources_text = "未检索到相关文档。"
+
+    code_text = format_code_block(code, exec_result) if code else ""
 
     if stream:
-        retrieved, answer_iter = rag.query(question, top_k=top_k, stream=True)
-        sources_text = ""
-        if retrieved:
-            parts = []
-            for i, (parent_doc, score, child_doc) in enumerate(retrieved, 1):
-                parts.append(format_source_info(parent_doc, score, i, child_doc))
-            sources_text = "\n".join(parts)
-        else:
-            sources_text = "未检索到相关文档。"
-
-        partial_answer = ""
         for chunk in answer_iter:
-            partial_answer += chunk
-            yield partial_answer, sources_text
-        return
+            if chunk:
+                history[-1][1] += chunk
+                yield history, query_info, sources_text, code_text
     else:
-        retrieved, answer = rag.query(question, top_k=top_k, stream=False)
-        sources_text = ""
-        if retrieved:
-            parts = []
-            for i, (parent_doc, score, child_doc) in enumerate(retrieved, 1):
-                parts.append(format_source_info(parent_doc, score, i, child_doc))
-            sources_text = "\n".join(parts)
-        else:
-            sources_text = "未检索到相关文档。"
-        yield answer, sources_text
+        history[-1][1] = answer_iter
+        yield history, query_info, sources_text, code_text
 
 
 def create_ui():
@@ -135,16 +227,19 @@ def create_ui():
         theme=gr.themes.Soft(),
         css="""
         .container { max-width: 1400px; margin: 0 auto; }
-        .answer-box { min-height: 300px; }
+        .chat-container { height: 600px; }
         .sources-box { min-height: 400px; }
+        .code-box { max-height: 400px; overflow-y: auto; }
         """,
     ) as demo:
+        session_state = gr.State({"session_id": DEFAULT_SESSION_ID})
+
         gr.Markdown(
             """
-            # 🔍 混合检索 RAG 问答系统
-            **基于 LangChain + ChromaDB + Ollama + BM25 + BGE Reranker**
+            # 🔍 智能 RAG 问答系统
+            **基于 LangChain + ChromaDB + Ollama + 混合检索 + 智能路由 + 多轮对话**
 
-            功能特性：支持 PDF/Word/TXT 文档上传，向量检索 + 关键词检索 + 智能重排序，本地大模型生成回答
+            支持：📄 文档问答 | 🧮 计算推理 | 💬 闲聊对话 | 📊 表格提取 | 🧠 对话记忆
             """
         )
 
@@ -168,16 +263,12 @@ def create_ui():
                     delete_input = gr.Textbox(label="要删除的文档名", placeholder="输入完整文件名")
                     delete_btn = gr.Button("🗑️ 删除文档", variant="stop")
 
-                clear_btn = gr.Button("⚠️ 清空所有数据", variant="stop")
+                with gr.Row():
+                    clear_data_btn = gr.Button("⚠️ 清空所有数据", variant="stop")
+                    clear_chat_btn = gr.Button("🔄 清空对话", variant="secondary")
 
             with gr.Column(scale=2, elem_classes="container"):
-                gr.Markdown("## 💬 智能问答")
-
-                question_input = gr.Textbox(
-                    label="请输入您的问题",
-                    placeholder="例如：请介绍一下文档的主要内容？",
-                    lines=2,
-                )
+                gr.Markdown("## 💬 智能对话")
 
                 with gr.Row():
                     top_k_slider = gr.Slider(
@@ -192,16 +283,34 @@ def create_ui():
                         value=True,
                     )
 
-                ask_btn = gr.Button("🚀 生成回答", variant="primary", size="lg")
+                chatbot = gr.Chatbot(
+                    label="对话",
+                    height=500,
+                    elem_classes="chat-container",
+                    bubble_full_width=False,
+                )
 
-                answer_output = gr.Markdown(
-                    label="🤖 回答",
-                    elem_classes="answer-box",
-                )
-                sources_output = gr.Markdown(
-                    label="📚 参考来源（含文档片段引用）",
-                    elem_classes="sources-box",
-                )
+                with gr.Row():
+                    msg_input = gr.Textbox(
+                        label="请输入您的问题",
+                        placeholder="例如：请计算一下销售额的增长率...",
+                        scale=4,
+                    )
+                    submit_btn = gr.Button("🚀 发送", variant="primary", scale=1, size="lg")
+
+                query_info_output = gr.Markdown(label="🔍 查询分析")
+
+                with gr.Tab("📚 参考来源"):
+                    sources_output = gr.Markdown(
+                        label="参考来源（含文档片段引用）",
+                        elem_classes="sources-box",
+                    )
+
+                with gr.Tab("💻 代码执行"):
+                    code_output = gr.Markdown(
+                        label="生成的代码与执行结果",
+                        elem_classes="code-box",
+                    )
 
         upload_btn.click(
             handle_upload,
@@ -217,19 +326,36 @@ def create_ui():
             inputs=[delete_input],
             outputs=[upload_output, doc_list],
         )
-        clear_btn.click(
+        clear_data_btn.click(
             clear_all_handler,
             outputs=[upload_output, doc_list],
         )
-        ask_btn.click(
-            answer_question,
-            inputs=[question_input, top_k_slider, stream_checkbox],
-            outputs=[answer_output, sources_output],
+        clear_chat_btn.click(
+            clear_chat_handler,
+            inputs=[chatbot],
+            outputs=[chatbot, msg_input, upload_output],
         )
-        question_input.submit(
-            answer_question,
-            inputs=[question_input, top_k_slider, stream_checkbox],
-            outputs=[answer_output, sources_output],
+
+        msg_input.submit(
+            user_input_handler,
+            inputs=[msg_input, chatbot],
+            outputs=[msg_input, chatbot, query_info_output, sources_output, code_output],
+            queue=False,
+        ).then(
+            bot_response_handler,
+            inputs=[chatbot, top_k_slider, stream_checkbox, session_state],
+            outputs=[chatbot, query_info_output, sources_output, code_output],
+        )
+
+        submit_btn.click(
+            user_input_handler,
+            inputs=[msg_input, chatbot],
+            outputs=[msg_input, chatbot, query_info_output, sources_output, code_output],
+            queue=False,
+        ).then(
+            bot_response_handler,
+            inputs=[chatbot, top_k_slider, stream_checkbox, session_state],
+            outputs=[chatbot, query_info_output, sources_output, code_output],
         )
 
     return demo
@@ -237,6 +363,7 @@ def create_ui():
 
 def main():
     demo = create_ui()
+    demo.queue()
     demo.launch(
         server_name="0.0.0.0",
         server_port=7860,

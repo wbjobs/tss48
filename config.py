@@ -31,6 +31,25 @@ class Config:
     LLM_TEMPERATURE: float = 0.7
     LLM_MAX_TOKENS: int = 2048
 
+    MAX_DIALOGUE_HISTORY: int = 20
+    DIALOGUE_SUMMARY_INTERVAL: int = 5
+    CODE_EXEC_TIMEOUT: int = 10
+    CODE_MAX_OUTPUT_LENGTH: int = 4000
+
+    QUERY_CLASSIFIER_MODEL: str = Config.LLM_MODEL
+    CLASSIFIER_TEMPERATURE: float = 0.1
+
+    CODE_GENERATOR_MODEL: str = Config.LLM_MODEL
+    CODE_GENERATOR_TEMPERATURE: float = 0.2
+
+    CHAT_HISTORY_DIR: str = os.path.join(Config.PERSIST_DIR, "chat_history")
+
+    QUERY_TYPES = {
+        "fact": "事实查询",
+        "calculation": "计算推理",
+        "chat": "闲聊对话",
+    }
+
     @staticmethod
     def ensure_dirs() -> None:
         for d in [
@@ -38,5 +57,6 @@ class Config:
             Config.CHROMA_PERSIST_DIR,
             Config.BM25_INDEX_DIR,
             Config.UPLOAD_DIR,
+            Config.CHAT_HISTORY_DIR,
         ]:
             os.makedirs(d, exist_ok=True)
